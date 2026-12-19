@@ -277,15 +277,27 @@ extern "C" uGDSError_t uGDSBatchIOSubmit(uGDSBatchHandle_t batch, unsigned nr,
     work.reserve(total_cmds);
 
     /* Coalesce all buffer registry lookups for this batch under a single
-     * g_driver.lock acquisition. */
+     * g_driver.lock acquisition, with a 1-entry cache for repeated buffers. */
     {
         std::lock_guard<std::mutex> drv_lock(g_driver.lock);
+        const void* last_ptr = nullptr;
+        BufEntry* last_be = nullptr;
         for (unsigned i = 0; i < nr; ++i) {
             BatchIOEntry& entry = bs->entries[base + i];
-            /* Hold in-flight reference until batch completions are drained
-             * or destroy finishes. Prevents Deregister from unmapping
-             * while batch commands retain PRPs from this buffer. */
-            entry.buf_entry = buf_lookup_locked(entry.devPtr_base);
+            BufEntry* be = nullptr;
+            if (entry.devPtr_base == last_ptr) {
+                be = last_be;
+                if (be != nullptr)
+                    be->in_flight.fetch_add(1, std::memory_order_acq_rel);
+            } else {
+                /* Hold in-flight reference until batch completions are drained
+                 * or destroy finishes. Prevents Deregister from unmapping
+                 * while batch commands retain PRPs from this buffer. */
+                be = buf_lookup_locked(entry.devPtr_base);
+                last_ptr = entry.devPtr_base;
+                last_be = be;
+            }
+            entry.buf_entry = be;
         }
     }
 
