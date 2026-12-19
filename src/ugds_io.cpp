@@ -281,6 +281,7 @@ ssize_t do_io_internal(uGDSHandle_t fh, void* bufPtr_base, size_t size,
 
         result = static_cast<ssize_t>(bytes_done);
 
+    out:
         /* Transfer timeout resources to the QP while we still hold
          * qp.lock.  A concurrent force teardown also acquires qp.lock
          * in cleanup_timeout_resources(), so this prevents the race
@@ -293,8 +294,6 @@ ssize_t do_io_internal(uGDSHandle_t fh, void* bufPtr_base, size_t size,
             }
             buf_dma = nullptr;
         }
-
-    out:;
     }
 
     if (timed_out) {
