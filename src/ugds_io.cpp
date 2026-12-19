@@ -318,7 +318,10 @@ static ssize_t do_sync_io(uGDSHandle_t fh, void* bufPtr_base, size_t size,
         hs = handle_lookup_locked(fh, &hs_sp);
         if (!hs) return -EBADF;
 
-        buf_entry = buf_lookup_locked(bufPtr_base);
+        if (bufPtr_base != nullptr && size != 0 &&
+            file_offset >= 0 && bufPtr_offset >= 0) {
+            buf_entry = buf_lookup_locked(bufPtr_base);
+        }
     }
 
     ssize_t ret = do_io_internal(hs, bufPtr_base, buf_entry, size,
