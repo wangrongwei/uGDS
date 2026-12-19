@@ -10,7 +10,7 @@
 #define cudaError_t hipError_t
 #define cudaSuccess hipSuccess
 typedef hipStream_t cudaStream_t;
-#else
+#elif defined(_CUDA) || defined(__CUDACC__)
 #include <cuda_runtime.h>
 #endif
 #include <mutex>
@@ -25,7 +25,7 @@ static uGDSError_t async_check_stream_backend(void* stream, const void* bufPtr_b
  * or hipStream_t, which implicitly convert. Internal dispatch
  * selects the correct backend launch function at compile time. */
 
-static void async_io_callback(void* userData)
+[[maybe_unused]] static void async_io_callback(void* userData)
 {
     AsyncRequest* req = static_cast<AsyncRequest*>(userData);
     size_t size = *req->size_p;
