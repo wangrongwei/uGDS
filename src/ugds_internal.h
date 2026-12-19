@@ -37,6 +37,22 @@
 /* SCT+SC (11-bit) from an NVMe completion: 0 = success. See NVMe Base Spec section 4.6.1. */
 #define UGDS_CPL_SCT_SC(cpl)     (((cpl)->dword[3] >> 17) & 0x7FF)
 
+/* Buffer registry entry with backend tracking for dual-backend dispatch.
+ * in_flight counts active IO references to prevent use-after-free
+ * during concurrent uGDSBufDeregister / uGDSDriverClose.
+ *
+ * Lifetime invariant: std::unordered_map guarantees pointer/reference
+ * stability across insertions and rehashes, and neither uGDSBufDeregister
+ * nor uGDSDriverClose erases an entry while in_flight > 0. Callers that
+ * acquire a BufEntry* via buf_lookup_locked() under g_driver.lock may
+ * read immutable fields (dma, backend) and later release lock-free via
+ * buf_release(). */
+struct BufEntry {
+    nvm_dma_t*            dma = nullptr;
+    uGDSBackend_t         backend = UGDS_BACKEND_DEFAULT;
+    std::atomic<uint32_t> in_flight{0};
+};
+
 struct IOQueuePair {
     nvm_queue_t    sq{};
     nvm_queue_t    cq{};
@@ -51,7 +67,7 @@ struct IOQueuePair {
     /* Timeout resources remain owned by the QP until controller recovery.
      * At most one synchronous operation can hold this QP lock. */
     nvm_dma_t*     timeout_dma = nullptr;           /* on-the-fly mapping */
-    const void*    timeout_registered_buf = nullptr; /* registered ref */
+    BufEntry*      timeout_buf_entry = nullptr;     /* registered buffer ref */
     std::mutex     lock;
 };
 
@@ -96,14 +112,8 @@ struct DriverState {
     std::unordered_map<HandleState*,
                        std::shared_ptr<HandleState>>  handle_registry;
 
-    /* Buffer registry with backend tracking for dual-backend dispatch.
-     * in_flight counts active IO references to prevent use-after-free
-     * during concurrent Deregister. */
-    struct BufEntry {
-        nvm_dma_t*           dma;
-        uGDSBackend_t        backend;
-        std::atomic<uint32_t> in_flight{0};
-    };
+    /* Buffer registry mapping registered buffer base pointers to BufEntry.
+     * Pointer stability guarantees safe lock-free release while in_flight > 0. */
     std::unordered_map<const void*, BufEntry>     buf_registry;
 
     /* RDMA MR tracking */
@@ -173,6 +183,26 @@ static inline void handle_release(HandleState* hs) {
     hs->handle_in_flight.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+/* Look up a registered buffer while g_driver.lock is held and acquire an
+ * in-flight reference. Returns nullptr if bufPtr_base is not registered.
+ * Caller MUST release via buf_release() (or transfer to a timeout slot). */
+static inline BufEntry* buf_lookup_locked(const void* bufPtr_base) {
+    auto it = g_driver.buf_registry.find(bufPtr_base);
+    if (it == g_driver.buf_registry.end())
+        return nullptr;
+    it->second.in_flight.fetch_add(1, std::memory_order_acq_rel);
+    return &it->second;
+}
+
+/* Lock-free release of an in-flight buffer reference. Safe because
+ * in_flight > 0 prevents erasure in uGDSBufDeregister/uGDSDriverClose
+ * and std::unordered_map preserves element addresses across rehashes.
+ * Caller must not access `entry` after this call. */
+static inline void buf_release(BufEntry* entry) {
+    if (entry != nullptr)
+        entry->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 struct PRPPool {
     nvm_dma_t*  dma       = nullptr;
     void*       buf       = nullptr;
@@ -190,6 +220,7 @@ struct CmdSlot {
 struct BatchIOEntry {
     void*               cookie        = nullptr;
     void*               devPtr_base   = nullptr;
+    BufEntry*           buf_entry     = nullptr; /* non-null while holding one in_flight ref */
     off_t               file_offset   = 0;
     off_t               devPtr_offset = 0;
     size_t              size          = 0;
@@ -229,12 +260,13 @@ static inline uGDSError_t make_error(uGDSOpError err) {
 
 #define UGDS_OK make_error(UGDS_SUCCESS)
 
-ssize_t do_io_internal(uGDSHandle_t fh, void* bufPtr_base, size_t size,
-                       off_t file_offset, off_t bufPtr_offset, uint8_t opcode);
+ssize_t do_io_internal(HandleState* hs, void* bufPtr_base, BufEntry* buf_entry,
+                       size_t size, off_t file_offset, off_t bufPtr_offset,
+                       uint8_t opcode);
 
 struct AsyncRequest {
-    uGDSHandle_t    fh;
     void*           bufPtr_base;
+    BufEntry*       buf_entry;           /* owns one in_flight ref until callback completes */
     size_t*         size_p;
     off_t*          file_offset_p;
     off_t*          bufPtr_offset_p;

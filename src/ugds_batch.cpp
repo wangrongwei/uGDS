@@ -8,14 +8,14 @@
 #include <time.h>
 #include <cstdio>
 
-/* Release in-flight reference held by batch submit.
- * Called on validation failure or when batch entry completes. */
-static void async_release_inflight_batch(void* devPtr_base)
+/* Release in-flight reference held by a batch entry (lock-free, idempotent).
+ * Called on validation failure, submit failure, completion drain, or destroy. */
+static inline void release_batch_entry_buf(BatchIOEntry& entry)
 {
-    std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-    auto it = g_driver.buf_registry.find(devPtr_base);
-    if (it != g_driver.buf_registry.end())
-        it->second.in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    if (entry.buf_entry != nullptr) {
+        buf_release(entry.buf_entry);
+        entry.buf_entry = nullptr;
+    }
 }
 
 static void cleanup_prp_pool(BatchState* bs)
@@ -95,7 +95,7 @@ static DrainResult drain_one_completion(IOQueuePair& qp, BatchState* bs)
         entry.error_code = entry.bytes_done;
         bs->n_completed++;
         /* Release in-flight reference when all sub-commands complete */
-        async_release_inflight_batch(entry.devPtr_base);
+        release_batch_entry_buf(entry);
     }
 
     return DrainResult::Completed;
@@ -242,6 +242,7 @@ extern "C" uGDSError_t uGDSBatchIOSubmit(uGDSBatchHandle_t batch, unsigned nr,
 
         entry.cookie = p.cookie;
         entry.devPtr_base = p.devPtr_base;
+        entry.buf_entry = nullptr;
         entry.file_offset = p.file_offset;
         entry.devPtr_offset = p.devPtr_offset;
         entry.size = p.size;
@@ -275,25 +276,24 @@ extern "C" uGDSError_t uGDSBatchIOSubmit(uGDSBatchHandle_t batch, unsigned nr,
     std::vector<SubCmd> work;
     work.reserve(total_cmds);
 
+    /* Coalesce all buffer registry lookups for this batch under a single
+     * g_driver.lock acquisition. */
+    {
+        std::lock_guard<std::mutex> drv_lock(g_driver.lock);
+        for (unsigned i = 0; i < nr; ++i) {
+            BatchIOEntry& entry = bs->entries[base + i];
+            /* Hold in-flight reference until batch completions are drained
+             * or destroy finishes. Prevents Deregister from unmapping
+             * while batch commands retain PRPs from this buffer. */
+            entry.buf_entry = buf_lookup_locked(entry.devPtr_base);
+        }
+    }
+
     for (unsigned i = 0; i < nr; ++i) {
         unsigned idx = base + i;
         BatchIOEntry& entry = bs->entries[idx];
 
-        nvm_dma_t* buf_dma = nullptr;
-        size_t buf_page_start = 0;
-        {
-            std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-            auto it = g_driver.buf_registry.find(entry.devPtr_base);
-            if (it != g_driver.buf_registry.end()) {
-                buf_dma = it->second.dma;
-                /* Hold in-flight reference until batch completions are drained
-                 * or destroy finishes. Prevents Deregister from unmapping
-                 * while batch commands retain PRPs from this buffer. */
-                it->second.in_flight.fetch_add(1, std::memory_order_acq_rel);
-            }
-        }
-
-        if (buf_dma == nullptr) {
+        if (entry.buf_entry == nullptr) {
             entry.status = UGDS_BATCH_FAILED;
             entry.error_code = -EINVAL;
             entry.n_cmds = 0;
@@ -302,13 +302,16 @@ extern "C" uGDSError_t uGDSBatchIOSubmit(uGDSBatchHandle_t batch, unsigned nr,
             continue;
         }
 
+        nvm_dma_t* buf_dma = entry.buf_entry->dma;
+        size_t buf_page_start = 0;
+
         if ((static_cast<size_t>(entry.devPtr_offset) % page_size) != 0) {
             entry.status = UGDS_BATCH_FAILED;
             entry.error_code = -EINVAL;
             entry.n_cmds = 0;
             entry.n_cmds_done = 0;
             bs->n_completed++;
-            async_release_inflight_batch(entry.devPtr_base);
+            release_batch_entry_buf(entry);
             continue;
         }
         buf_page_start = static_cast<size_t>(entry.devPtr_offset) / page_size;
@@ -322,7 +325,7 @@ extern "C" uGDSError_t uGDSBatchIOSubmit(uGDSBatchHandle_t batch, unsigned nr,
             entry.n_cmds = 0;
             entry.n_cmds_done = 0;
             bs->n_completed++;
-            async_release_inflight_batch(entry.devPtr_base);
+            release_batch_entry_buf(entry);
             continue;
         }
 
@@ -354,7 +357,7 @@ extern "C" uGDSError_t uGDSBatchIOSubmit(uGDSBatchHandle_t batch, unsigned nr,
             for (unsigned i = 0; i < nr; ++i) {
                 BatchIOEntry& e = bs->entries[base + i];
                 if (e.status == UGDS_BATCH_WAITING) {
-                    async_release_inflight_batch(e.devPtr_base);
+                    release_batch_entry_buf(e);
                     e.status = UGDS_BATCH_FAILED;
                     e.n_cmds = 0;
                 }
@@ -569,7 +572,7 @@ extern "C" void uGDSBatchIODestroy(uGDSBatchHandle_t batch)
         for (unsigned i = 0; i < bs->n_entries; ++i) {
             BatchIOEntry& entry = bs->entries[i];
             if (entry.n_cmds > 0 && entry.n_cmds_done < entry.n_cmds) {
-                async_release_inflight_batch(entry.devPtr_base);
+                release_batch_entry_buf(entry);
                 entry.status = UGDS_BATCH_FAILED;
             }
         }

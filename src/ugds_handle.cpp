@@ -53,24 +53,19 @@ static void cleanup_timeout_resources(HandleState* hs) {
     for (auto& qp_ptr : hs->qps) {
         IOQueuePair& qp = *qp_ptr;
         nvm_dma_t* timeout_dma = nullptr;
-        const void* registered_buf = nullptr;
+        BufEntry* timeout_buf = nullptr;
         {
             std::lock_guard<std::mutex> qp_lock(qp.lock);
             timeout_dma = qp.timeout_dma;
-            registered_buf = qp.timeout_registered_buf;
+            timeout_buf = qp.timeout_buf_entry;
             qp.timeout_dma = nullptr;
-            qp.timeout_registered_buf = nullptr;
+            qp.timeout_buf_entry = nullptr;
         }
 
         if (timeout_dma != nullptr)
             nvm_dma_unmap(timeout_dma);
 
-        if (registered_buf != nullptr) {
-            std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-            auto it = g_driver.buf_registry.find(registered_buf);
-            if (it != g_driver.buf_registry.end())
-                it->second.in_flight.fetch_sub(1, std::memory_order_acq_rel);
-        }
+        buf_release(timeout_buf);
     }
 }
 

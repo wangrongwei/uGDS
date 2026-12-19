@@ -81,10 +81,21 @@ static nvm_cpl_t* wait_for_completion(HandleState* hs, IOQueuePair& qp)
     }
 }
 
-ssize_t do_io_internal(uGDSHandle_t fh, void* bufPtr_base, size_t size,
-                       off_t file_offset, off_t bufPtr_offset, uint8_t opcode)
+struct BufEntryGuard {
+    BufEntry* entry;
+    ~BufEntryGuard() { buf_release(entry); }
+    BufEntry* release() {
+        BufEntry* e = entry;
+        entry = nullptr;
+        return e;
+    }
+};
+
+ssize_t do_io_internal(HandleState* hs, void* bufPtr_base, BufEntry* buf_entry,
+                       size_t size, off_t file_offset, off_t bufPtr_offset,
+                       uint8_t opcode)
 {
-    HandleState* hs = static_cast<HandleState*>(fh);
+    BufEntryGuard buf_guard{buf_entry};
 
     if (hs == nullptr || bufPtr_base == nullptr || size == 0) {
         return -EINVAL;
@@ -109,21 +120,9 @@ ssize_t do_io_internal(uGDSHandle_t fh, void* bufPtr_base, size_t size,
     bool on_the_fly = false;
     size_t buf_page_start = 0;
 
-    {
-        std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-        auto it = g_driver.buf_registry.find(bufPtr_base);
-        if (it != g_driver.buf_registry.end()) {
-            buf_dma = it->second.dma;
-            it->second.in_flight.fetch_add(1, std::memory_order_acq_rel);
-        }
-    }
-
-    if (buf_dma != nullptr) {
+    if (buf_entry != nullptr) {
+        buf_dma = buf_entry->dma;
         if ((static_cast<size_t>(bufPtr_offset) % page_size) != 0) {
-            std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-            auto it = g_driver.buf_registry.find(bufPtr_base);
-            if (it != g_driver.buf_registry.end())
-                it->second.in_flight.fetch_sub(1, std::memory_order_acq_rel);
             return -EINVAL;
         }
         buf_page_start = static_cast<size_t>(bufPtr_offset) / page_size;
@@ -133,10 +132,6 @@ ssize_t do_io_internal(uGDSHandle_t fh, void* bufPtr_base, size_t size,
         size_t pages_needed = (size - 1) / page_size + 1;
         if (pages_needed > buf_dma->n_ioaddrs ||
             buf_page_start > buf_dma->n_ioaddrs - pages_needed) {
-            std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-            auto it = g_driver.buf_registry.find(bufPtr_base);
-            if (it != g_driver.buf_registry.end())
-                it->second.in_flight.fetch_sub(1, std::memory_order_acq_rel);
             return -EINVAL;
         }
     } else {
@@ -290,7 +285,7 @@ ssize_t do_io_internal(uGDSHandle_t fh, void* bufPtr_base, size_t size,
             if (on_the_fly) {
                 qp.timeout_dma = buf_dma;
             } else {
-                qp.timeout_registered_buf = bufPtr_base;
+                qp.timeout_buf_entry = buf_guard.release();
             }
             buf_dma = nullptr;
         }
@@ -303,12 +298,6 @@ ssize_t do_io_internal(uGDSHandle_t fh, void* bufPtr_base, size_t size,
                 "Controller reset required.\n");
     } else if (on_the_fly && buf_dma != nullptr) {
         nvm_dma_unmap(buf_dma);
-    } else if (!on_the_fly && buf_dma != nullptr) {
-        /* Registered buffer: release in-flight reference. */
-        std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-        auto it = g_driver.buf_registry.find(bufPtr_base);
-        if (it != g_driver.buf_registry.end())
-            it->second.in_flight.fetch_sub(1, std::memory_order_acq_rel);
     }
 
     return result;
@@ -319,11 +308,21 @@ static ssize_t do_sync_io(uGDSHandle_t fh, void* bufPtr_base, size_t size,
                           uint8_t opcode)
 {
     if (fh == nullptr) return -EINVAL;
+
     std::shared_ptr<HandleState> hs_sp;
-    HandleState* hs = handle_lookup(fh, &hs_sp);
-    if (!hs) return -EBADF;
-    ssize_t ret = do_io_internal(fh, bufPtr_base, size, file_offset,
-                                 bufPtr_offset, opcode);
+    HandleState* hs = nullptr;
+    BufEntry* buf_entry = nullptr;
+
+    {
+        std::lock_guard<std::mutex> drv_lock(g_driver.lock);
+        hs = handle_lookup_locked(fh, &hs_sp);
+        if (!hs) return -EBADF;
+
+        buf_entry = buf_lookup_locked(bufPtr_base);
+    }
+
+    ssize_t ret = do_io_internal(hs, bufPtr_base, buf_entry, size,
+                                 file_offset, bufPtr_offset, opcode);
     handle_release(hs);
     return ret;
 }

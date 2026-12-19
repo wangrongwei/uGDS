@@ -17,7 +17,7 @@ typedef hipStream_t cudaStream_t;
 
 /* Forward declaration for dual-backend stream validation */
 #if defined(_CUDA) && defined(__HIP_PLATFORM_AMD__)
-static uGDSError_t async_check_stream_backend(void* stream, const void* bufPtr_base);
+static uGDSError_t async_check_stream_backend(void* stream, uGDSBackend_t buf_backend);
 #endif
 
 /* Backend-neutral async IO.
@@ -28,26 +28,20 @@ static uGDSError_t async_check_stream_backend(void* stream, const void* bufPtr_b
 [[maybe_unused]] static void async_io_callback(void* userData)
 {
     AsyncRequest* req = static_cast<AsyncRequest*>(userData);
+    HandleState* hs = req->hs_sp.get();
     size_t size = *req->size_p;
     off_t file_offset = *req->file_offset_p;
     off_t bufPtr_offset = *req->bufPtr_offset_p;
 
-    ssize_t ret = do_io_internal(req->fh, req->bufPtr_base, size,
+    /* Ownership of req->buf_entry's in-flight ref transfers to do_io_internal,
+     * which releases it lock-free on return (or moves it to qp.timeout_buf_entry
+     * on timeout). */
+    ssize_t ret = do_io_internal(hs, req->bufPtr_base, req->buf_entry, size,
                                   file_offset, bufPtr_offset, req->opcode);
     *req->bytes_done_p = ret;
 
-    /* Release the in-flight reference held by async_validate.
-     * do_io_internal manages its own reference for registered buffers,
-     * so this accounts for the enqueue-time increment only. */
-    {
-        std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-        auto it = g_driver.buf_registry.find(req->bufPtr_base);
-        if (it != g_driver.buf_registry.end())
-            it->second.in_flight.fetch_sub(1, std::memory_order_acq_rel);
-    }
-
     /* Release handle reference so HandleDeregister can proceed. */
-    handle_release(static_cast<HandleState*>(req->fh));
+    handle_release(hs);
 
     delete req;
 }
@@ -55,7 +49,8 @@ static uGDSError_t async_check_stream_backend(void* stream, const void* bufPtr_b
 static uGDSError_t async_validate(uGDSHandle_t fh, void* bufPtr_base,
                                    size_t* size_p, off_t* file_offset_p,
                                    off_t* bufPtr_offset_p, ssize_t* bytes_done_p,
-                                   std::shared_ptr<HandleState>* hs_sp_out)
+                                   std::shared_ptr<HandleState>* hs_sp_out,
+                                   BufEntry** buf_entry_out)
 {
     if (!g_driver.initialized)
         return make_error(UGDS_DRIVER_NOT_INITIALIZED);
@@ -66,14 +61,12 @@ static uGDSError_t async_validate(uGDSHandle_t fh, void* bufPtr_base,
         return make_error(UGDS_INVALID_VALUE);
 
     std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-    auto it = g_driver.buf_registry.find(bufPtr_base);
-    if (it == g_driver.buf_registry.end())
-        return make_error(UGDS_INVALID_VALUE);
-
     /* Hold in-flight reference from enqueue until callback completes.
      * This prevents uGDSBufDeregister from unmapping the buffer
-     * while the async request is queued but not yet executed. */
-    it->second.in_flight.fetch_add(1, std::memory_order_acq_rel);
+     * while the async request is queued or executing. */
+    BufEntry* buf_entry = buf_lookup_locked(bufPtr_base);
+    if (buf_entry == nullptr)
+        return make_error(UGDS_INVALID_VALUE);
 
     /* Also hold a handle reference so HandleDeregister cannot free
      * the HandleState (QPs, controller) while the async callback
@@ -82,21 +75,22 @@ static uGDSError_t async_validate(uGDSHandle_t fh, void* bufPtr_base,
     HandleState* hs = handle_lookup_locked(fh, hs_sp_out);
     if (!hs) {
         /* Roll back buffer in_flight ref on handle acquire failure */
-        it->second.in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        buf_release(buf_entry);
         return make_error(UGDS_INVALID_VALUE);
     }
 
+    *buf_entry_out = buf_entry;
     return UGDS_OK;
 }
 
-static AsyncRequest* make_async_request(uGDSHandle_t fh, void* bufPtr_base,
+static AsyncRequest* make_async_request(void* bufPtr_base, BufEntry* buf_entry,
                                          size_t* size_p, off_t* file_offset_p,
                                          off_t* bufPtr_offset_p, ssize_t* bytes_done_p,
                                          uint8_t opcode,
                                          std::shared_ptr<HandleState> hs_sp)
 {
     AsyncRequest* req = new (std::nothrow) AsyncRequest{
-        fh, bufPtr_base, size_p, file_offset_p, bufPtr_offset_p,
+        bufPtr_base, buf_entry, size_p, file_offset_p, bufPtr_offset_p,
         bytes_done_p, opcode, std::move(hs_sp)
     };
     return req;
@@ -195,13 +189,10 @@ static uGDSError_t async_launch_host_func(ugsd_stream_t stream,
 }
 #endif
 
-static void async_release_inflight(void* bufPtr_base,
+static void async_release_inflight(BufEntry* buf_entry,
                                     std::shared_ptr<HandleState>* hs_sp)
 {
-    std::lock_guard<std::mutex> drv_lock(g_driver.lock);
-    auto it = g_driver.buf_registry.find(bufPtr_base);
-    if (it != g_driver.buf_registry.end())
-        it->second.in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    buf_release(buf_entry);
 
     if (hs_sp && *hs_sp) {
         handle_release(hs_sp->get());
@@ -215,46 +206,43 @@ static uGDSError_t do_async_io(uGDSHandle_t fh, void* bufPtr_base,
                                uint8_t opcode, void* stream)
 {
     std::shared_ptr<HandleState> hs_sp;
+    BufEntry* buf_entry = nullptr;
     uGDSError_t st = async_validate(fh, bufPtr_base, size_p, file_offset_p,
-                                     bufPtr_offset_p, bytes_done_p, &hs_sp);
+                                     bufPtr_offset_p, bytes_done_p,
+                                     &hs_sp, &buf_entry);
     if (st.err != UGDS_SUCCESS) return st;
 
 #if defined(_CUDA) && defined(__HIP_PLATFORM_AMD__)
-    /* Dual-backend: check stream/buffer backend compatibility BEFORE
-     * allocating request to avoid leak on mismatch. */
+    /* Dual-backend: read immutable backend BEFORE launching the host callback
+     * (in_flight >= 1 keeps buf_entry alive without locking) and check
+     * stream/buffer compatibility before allocating AsyncRequest. */
+    const uGDSBackend_t backend = buf_entry->backend;
     {
-        uGDSError_t sbe = async_check_stream_backend(stream, bufPtr_base);
+        uGDSError_t sbe = async_check_stream_backend(stream, backend);
         if (sbe.err != UGDS_SUCCESS) {
-            async_release_inflight(bufPtr_base, &hs_sp);
+            async_release_inflight(buf_entry, &hs_sp);
             return sbe;
         }
     }
 #endif
 
     /* Keep a copy of hs_sp so we can release on launch failure.
-     * The request also holds a copy. */
-    AsyncRequest* req = make_async_request(fh, bufPtr_base, size_p, file_offset_p,
-                                            bufPtr_offset_p, bytes_done_p, opcode,
-                                            hs_sp);
+     * The request also holds a copy and owns buf_entry's in-flight ref
+     * once async_launch_host_func succeeds. */
+    AsyncRequest* req = make_async_request(bufPtr_base, buf_entry, size_p,
+                                            file_offset_p, bufPtr_offset_p,
+                                            bytes_done_p, opcode, hs_sp);
     if (req == nullptr) {
-        async_release_inflight(bufPtr_base, &hs_sp);
+        async_release_inflight(buf_entry, &hs_sp);
         return make_error(UGDS_INTERNAL_ERROR);
     }
 #if defined(_CUDA) && defined(__HIP_PLATFORM_AMD__)
-    /* Dual-backend: look up buffer's registered backend */
-    uGDSBackend_t backend = UGDS_BACKEND_DEFAULT;
-    {
-        std::lock_guard<std::mutex> guard(g_driver.lock);
-        auto it = g_driver.buf_registry.find(bufPtr_base);
-        if (it != g_driver.buf_registry.end())
-            backend = it->second.backend;
-    }
     uGDSError_t est = async_launch_host_func((ugsd_stream_t)stream, req, opcode, backend);
 #else
     uGDSError_t est = async_launch_host_func((ugsd_stream_t)stream, req, opcode);
 #endif
     if (est.err != UGDS_SUCCESS)
-        async_release_inflight(bufPtr_base, &hs_sp);
+        async_release_inflight(buf_entry, &hs_sp);
     return est;
 }
 
@@ -321,20 +309,11 @@ extern "C" uGDSError_t uGDSStreamDeregister(void* stream)
 
 /* Validate that the stream's backend matches the buffer's backend.
  * Returns UGDS_OK if compatible, error otherwise. */
-static uGDSError_t async_check_stream_backend(void* stream, const void* bufPtr_base)
+static uGDSError_t async_check_stream_backend(void* stream, uGDSBackend_t buf_backend)
 {
     /* NULL stream means default stream -- always allowed */
     if (stream == nullptr)
         return UGDS_OK;
-
-    /* Look up buffer backend */
-    uGDSBackend_t buf_backend = UGDS_BACKEND_DEFAULT;
-    {
-        std::lock_guard<std::mutex> guard(g_driver.lock);
-        auto it = g_driver.buf_registry.find(const_cast<void*>(bufPtr_base));
-        if (it != g_driver.buf_registry.end())
-            buf_backend = it->second.backend;
-    }
 
     /* Look up stream backend */
     uGDSBackend_t stream_backend = UGDS_BACKEND_DEFAULT;
