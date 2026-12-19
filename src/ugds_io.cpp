@@ -314,27 +314,30 @@ ssize_t do_io_internal(uGDSHandle_t fh, void* bufPtr_base, size_t size,
     return result;
 }
 
-extern "C" ssize_t uGDSRead(uGDSHandle_t fh, void* bufPtr_base, size_t size,
-                              off_t file_offset, off_t bufPtr_offset)
+static ssize_t do_sync_io(uGDSHandle_t fh, void* bufPtr_base, size_t size,
+                          off_t file_offset, off_t bufPtr_offset,
+                          uint8_t opcode)
 {
     if (fh == nullptr) return -EINVAL;
     std::shared_ptr<HandleState> hs_sp;
     HandleState* hs = handle_lookup(fh, &hs_sp);
     if (!hs) return -EBADF;
-    ssize_t ret = do_io_internal(fh, bufPtr_base, size, file_offset, bufPtr_offset, NVM_IO_READ);
+    ssize_t ret = do_io_internal(fh, bufPtr_base, size, file_offset,
+                                 bufPtr_offset, opcode);
     handle_release(hs);
     return ret;
+}
+
+extern "C" ssize_t uGDSRead(uGDSHandle_t fh, void* bufPtr_base, size_t size,
+                              off_t file_offset, off_t bufPtr_offset)
+{
+    return do_sync_io(fh, bufPtr_base, size, file_offset, bufPtr_offset,
+                      NVM_IO_READ);
 }
 
 extern "C" ssize_t uGDSWrite(uGDSHandle_t fh, const void* bufPtr_base, size_t size,
                                off_t file_offset, off_t bufPtr_offset)
 {
-    if (fh == nullptr) return -EINVAL;
-    std::shared_ptr<HandleState> hs_sp;
-    HandleState* hs = handle_lookup(fh, &hs_sp);
-    if (!hs) return -EBADF;
-    ssize_t ret = do_io_internal(fh, const_cast<void*>(bufPtr_base), size, file_offset, bufPtr_offset,
-                 NVM_IO_WRITE);
-    handle_release(hs);
-    return ret;
+    return do_sync_io(fh, const_cast<void*>(bufPtr_base), size, file_offset,
+                      bufPtr_offset, NVM_IO_WRITE);
 }

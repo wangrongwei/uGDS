@@ -209,16 +209,14 @@ static void async_release_inflight(void* bufPtr_base,
     }
 }
 
-/* -- Public async API (void* stream for dual-backend support) -- */
-
-extern "C" uGDSError_t uGDSReadAsync(uGDSHandle_t fh, void* bufPtr_base,
-                                       size_t* size_p, off_t* file_offset_p,
-                                       off_t* bufPtr_offset_p, ssize_t* bytes_read_p,
-                                       void* stream)
+static uGDSError_t do_async_io(uGDSHandle_t fh, void* bufPtr_base,
+                               size_t* size_p, off_t* file_offset_p,
+                               off_t* bufPtr_offset_p, ssize_t* bytes_done_p,
+                               uint8_t opcode, void* stream)
 {
     std::shared_ptr<HandleState> hs_sp;
     uGDSError_t st = async_validate(fh, bufPtr_base, size_p, file_offset_p,
-                                     bufPtr_offset_p, bytes_read_p, &hs_sp);
+                                     bufPtr_offset_p, bytes_done_p, &hs_sp);
     if (st.err != UGDS_SUCCESS) return st;
 
 #if defined(_CUDA) && defined(__HIP_PLATFORM_AMD__)
@@ -236,7 +234,7 @@ extern "C" uGDSError_t uGDSReadAsync(uGDSHandle_t fh, void* bufPtr_base,
     /* Keep a copy of hs_sp so we can release on launch failure.
      * The request also holds a copy. */
     AsyncRequest* req = make_async_request(fh, bufPtr_base, size_p, file_offset_p,
-                                            bufPtr_offset_p, bytes_read_p, NVM_IO_READ,
+                                            bufPtr_offset_p, bytes_done_p, opcode,
                                             hs_sp);
     if (req == nullptr) {
         async_release_inflight(bufPtr_base, &hs_sp);
@@ -251,20 +249,24 @@ extern "C" uGDSError_t uGDSReadAsync(uGDSHandle_t fh, void* bufPtr_base,
         if (it != g_driver.buf_registry.end())
             backend = it->second.backend;
     }
-    {
-        uGDSError_t est = async_launch_host_func((ugsd_stream_t)stream, req, NVM_IO_READ, backend);
-        if (est.err != UGDS_SUCCESS)
-            async_release_inflight(bufPtr_base, &hs_sp);
-        return est;
-    }
+    uGDSError_t est = async_launch_host_func((ugsd_stream_t)stream, req, opcode, backend);
 #else
-    {
-        uGDSError_t est = async_launch_host_func((ugsd_stream_t)stream, req, NVM_IO_READ);
-        if (est.err != UGDS_SUCCESS)
-            async_release_inflight(bufPtr_base, &hs_sp);
-        return est;
-    }
+    uGDSError_t est = async_launch_host_func((ugsd_stream_t)stream, req, opcode);
 #endif
+    if (est.err != UGDS_SUCCESS)
+        async_release_inflight(bufPtr_base, &hs_sp);
+    return est;
+}
+
+/* -- Public async API (void* stream for dual-backend support) -- */
+
+extern "C" uGDSError_t uGDSReadAsync(uGDSHandle_t fh, void* bufPtr_base,
+                                       size_t* size_p, off_t* file_offset_p,
+                                       off_t* bufPtr_offset_p, ssize_t* bytes_read_p,
+                                       void* stream)
+{
+    return do_async_io(fh, bufPtr_base, size_p, file_offset_p,
+                       bufPtr_offset_p, bytes_read_p, NVM_IO_READ, stream);
 }
 
 extern "C" uGDSError_t uGDSWriteAsync(uGDSHandle_t fh, void* bufPtr_base,
@@ -272,53 +274,8 @@ extern "C" uGDSError_t uGDSWriteAsync(uGDSHandle_t fh, void* bufPtr_base,
                                         off_t* bufPtr_offset_p, ssize_t* bytes_written_p,
                                         void* stream)
 {
-    std::shared_ptr<HandleState> hs_sp;
-    uGDSError_t st = async_validate(fh, bufPtr_base, size_p, file_offset_p,
-                                     bufPtr_offset_p, bytes_written_p, &hs_sp);
-    if (st.err != UGDS_SUCCESS) return st;
-
-#if defined(_CUDA) && defined(__HIP_PLATFORM_AMD__)
-    /* Dual-backend: check stream/buffer backend compatibility BEFORE
-     * allocating request to avoid leak on mismatch. */
-    {
-        uGDSError_t sbe = async_check_stream_backend(stream, bufPtr_base);
-        if (sbe.err != UGDS_SUCCESS) {
-            async_release_inflight(bufPtr_base, &hs_sp);
-            return sbe;
-        }
-    }
-#endif
-
-    AsyncRequest* req = make_async_request(fh, bufPtr_base, size_p, file_offset_p,
-                                            bufPtr_offset_p, bytes_written_p, NVM_IO_WRITE,
-                                            hs_sp);
-    if (req == nullptr) {
-        async_release_inflight(bufPtr_base, &hs_sp);
-        return make_error(UGDS_INTERNAL_ERROR);
-    }
-#if defined(_CUDA) && defined(__HIP_PLATFORM_AMD__)
-    /* Dual-backend: look up buffer's registered backend */
-    uGDSBackend_t backend = UGDS_BACKEND_DEFAULT;
-    {
-        std::lock_guard<std::mutex> guard(g_driver.lock);
-        auto it = g_driver.buf_registry.find(bufPtr_base);
-        if (it != g_driver.buf_registry.end())
-            backend = it->second.backend;
-    }
-    {
-        uGDSError_t est = async_launch_host_func((ugsd_stream_t)stream, req, NVM_IO_WRITE, backend);
-        if (est.err != UGDS_SUCCESS)
-            async_release_inflight(bufPtr_base, &hs_sp);
-        return est;
-    }
-#else
-    {
-        uGDSError_t est = async_launch_host_func((ugsd_stream_t)stream, req, NVM_IO_WRITE);
-        if (est.err != UGDS_SUCCESS)
-            async_release_inflight(bufPtr_base, &hs_sp);
-        return est;
-    }
-#endif
+    return do_async_io(fh, bufPtr_base, size_p, file_offset_p,
+                       bufPtr_offset_p, bytes_written_p, NVM_IO_WRITE, stream);
 }
 
 #if defined(_CUDA) && defined(__HIP_PLATFORM_AMD__)
