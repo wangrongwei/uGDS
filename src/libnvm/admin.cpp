@@ -145,6 +145,13 @@ int nvm_admin_ctrl_info(nvm_aq_ref ref, struct nvm_ctrl_info* info, void* ptr, u
 
     info->max_data_size = (1UL << bytes[77]) * (1UL << (12 + CAP$MPSMIN(ctrl->mm_ptr)));
     info->max_data_pages = info->max_data_size / info->page_size;
+
+    /* Per NVMe spec, MDTS == 0 means no maximum data transfer limit. */
+    if (bytes[77] == 0) {
+        info->max_data_size = 0;
+        info->max_data_pages = 0;
+    }
+
     info->sq_entry_size = 1 << _RB(bytes[512], 3, 0);
     info->cq_entry_size = 1 << _RB(bytes[513], 3, 0);
     info->max_out_cmds = *((uint16_t*) (bytes + 514));
